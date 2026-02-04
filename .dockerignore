@@ -1,0 +1,56 @@
+# Node modules (will be installed in container)
+node_modules
+npm-debug.log
+yarn-error.log
+
+# Environment files (set via Render dashboard)
+.env
+.env.local
+.env.*.local
+
+# Git files
+.git
+.gitignore
+.github
+
+# IDE and editor files
+.vscode
+.idea
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Screenshots and logs (generated at runtime)
+playwright-*.png
+puppeteer-*.png
+*.log
+
+# Build artifacts
+dist
+build
+coverage
+
+# Documentation (not needed in container)
+README.md
+DEPLOYMENT_GUIDE.md
+CHECKLIST.md
+*.md
+
+# Development files
+.editorconfig
+.prettierrc
+.eslintrc*
+
+# Test files
+test
+tests
+*.test.js
+*.spec.js
+
+# Backup files
+*.backup
+server.js.backup

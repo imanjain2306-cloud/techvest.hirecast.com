@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: techvest-linkedin-automation
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 3000
+    # Add these environment variables manually in Render dashboard:
+    # - AZURE_OPENAI_API_KEY
+    # - AZURE_OPENAI_ENDPOINT
+    # - AZURE_OPENAI_DEPLOYMENT_NAME
+    # - AZURE_OPENAI_API_VERSION
+    # - LINKEDIN_EMAIL
+    # - LINKEDIN_PASSWORD

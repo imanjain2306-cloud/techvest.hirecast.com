@@ -1,0 +1,17 @@
+node_modules/
+.env
+.DS_Store
+*.log
+package-lock.json
+
+# Playwright screenshots
+playwright-*.png
+puppeteer-*.png
+
+# Build files
+dist/
+build/
+
+# IDE
+.vscode/
+.idea/

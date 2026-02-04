@@ -1,0 +1,1226 @@
+require('dotenv').config();
+const express = require('express');
+const bodyParser = require('body-parser');
+const cors = require('cors');
+const axios = require('axios');
+const { AzureOpenAI } = require('openai');
+const puppeteer = require('puppeteer-extra');
+const StealthPlugin = require('puppeteer-extra-plugin-stealth');
+
+// Use stealth plugin to avoid detection
+puppeteer.use(StealthPlugin());
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+// Helper function to delay execution
+const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+// Middleware
+app.use(cors());
+app.use(bodyParser.json());
+app.use(bodyParser.urlencoded({ extended: true }));
+app.use(express.static('public'));
+
+// Initialize Azure OpenAI Client
+const openaiClient = new AzureOpenAI({
+  apiKey: process.env.AZURE_OPENAI_API_KEY,
+  endpoint: process.env.AZURE_OPENAI_ENDPOINT,
+  apiVersion: process.env.AZURE_OPENAI_API_VERSION,
+  deployment: process.env.AZURE_OPENAI_DEPLOYMENT_NAME
+});
+
+// Route: Modify content using Azure OpenAI
+app.post('/api/modify-content', async (req, res) => {
+  try {
+    const { content, modifications } = req.body;
+
+    if (!content || !modifications) {
+      return res.status(400).json({ 
+        error: 'Content and modifications are required' 
+      });
+    }
+
+    const prompt = `Original Content:\n${content}\n\nModification Requirements:\n${modifications}\n\nPlease modify the content according to the requirements above. Return only the modified content without any explanations.`;
+
+    const response = await openaiClient.chat.completions.create({
+      model: process.env.AZURE_OPENAI_DEPLOYMENT_NAME,
+      messages: [
+        {
+          role: 'system',
+          content: 'You are a professional content writer and editor. Modify the given content according to the user\'s requirements while maintaining professionalism and clarity.'
+        },
+        {
+          role: 'user',
+          content: prompt
+        }
+      ],
+      max_tokens: 1000,
+      temperature: 0.7
+    });
+
+    const modifiedContent = response.choices[0].message.content.trim();
+    res.json({ modifiedContent });
+
+  } catch (error) {
+    console.error('Error modifying content:', error);
+    res.status(500).json({ 
+      error: 'Failed to modify content',
+      details: error.message 
+    });
+  }
+});
+
+// Route: Generate hashtags using Azure OpenAI
+app.post('/api/generate-hashtags', async (req, res) => {
+  try {
+    const { content } = req.body;
+
+    if (!content) {
+      return res.status(400).json({ 
+        error: 'Content is required' 
+      });
+    }
+
+    const prompt = `Based on the following LinkedIn post content, generate 5-8 relevant and trending hashtags. Return only the hashtags separated by spaces, starting with #.\n\nContent:\n${content}`;
+
+    const response = await openaiClient.chat.completions.create({
+      model: process.env.AZURE_OPENAI_DEPLOYMENT_NAME,
+      messages: [
+        {
+          role: 'system',
+          content: 'You are a social media expert specializing in LinkedIn. Generate relevant, professional hashtags that will increase post visibility.'
+        },
+        {
+          role: 'user',
+          content: prompt
+        }
+      ],
+      max_tokens: 200,
+      temperature: 0.8
+    });
+
+    const hashtags = response.choices[0].message.content.trim();
+    res.json({ hashtags });
+
+  } catch (error) {
+    console.error('Error generating hashtags:', error);
+    res.status(500).json({ 
+      error: 'Failed to generate hashtags',
+      details: error.message 
+    });
+  }
+});
+
+// Route: Post to LinkedIn using Puppeteer (Email/Password)
+app.post('/api/post-to-linkedin', async (req, res) => {
+  let browser;
+  try {
+    const { content, hashtags } = req.body;
+
+    if (!content) {
+      return res.status(400).json({ 
+        error: 'Content is required' 
+      });
+    }
+
+    // Check if LinkedIn credentials are available
+    if (!process.env.LINKEDIN_EMAIL || !process.env.LINKEDIN_PASSWORD) {
+      return res.status(400).json({ 
+        error: 'LinkedIn email and password not configured. Please add LINKEDIN_EMAIL and LINKEDIN_PASSWORD to your .env file.' 
+      });
+    }
+
+    // Combine content with hashtags
+    const fullContent = hashtags ? `${content}\n\n${hashtags}` : content;
+    
+    console.log('='.repeat(50));
+    console.log('CONTENT TO POST:');
+    console.log(fullContent);
+    console.log('='.repeat(50));
+
+    console.log('Launching browser...');
+    
+    // Launch browser
+    browser = await puppeteer.launch({
+      headless: false, // Set to true for production
+      args: [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-blink-features=AutomationControlled',
+        '--disable-dev-shm-usage'
+      ]
+    });
+
+    const page = await browser.newPage();
+    
+    // Set user agent to look like a real browser
+    await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36');
+    
+    // Set viewport
+    await page.setViewport({ width: 1280, height: 800 });
+
+    console.log('Navigating to LinkedIn...');
+    
+    // Navigate to LinkedIn login
+    await page.goto('https://www.linkedin.com/login', { 
+      waitUntil: 'domcontentloaded',
+      timeout: 60000 
+    });
+
+    // Wait for page to be ready
+    await delay(2000);
+
+    console.log('Logging in...');
+
+    // Fill in login credentials
+    await page.waitForSelector('#username', { timeout: 10000 });
+    await page.type('#username', process.env.LINKEDIN_EMAIL, { delay: 100 });
+    await page.type('#password', process.env.LINKEDIN_PASSWORD, { delay: 100 });
+
+    // Click login button
+    await page.click('button[type="submit"]');
+    
+    // Wait for either successful login or error
+    try {
+      await page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 60000 });
+    } catch (error) {
+      // Navigation might timeout, but that's okay if we're logged in
+      console.log('Navigation timeout, checking if login was successful...');
+    }
+
+    // Wait a bit for the page to settle
+    await delay(3000);
+
+    console.log('Login attempt completed, checking status...');
+
+    // Check if we need to handle security verification
+    const currentUrl = page.url();
+    if (currentUrl.includes('checkpoint') || currentUrl.includes('challenge')) {
+      console.log('Security checkpoint detected');
+      await delay(30000); // Wait 30 seconds for manual verification
+      
+      // Check if still on checkpoint
+      if (page.url().includes('checkpoint') || page.url().includes('challenge')) {
+        await browser.close();
+        return res.status(400).json({ 
+          error: 'LinkedIn security verification required. Please complete the verification in the browser window and try again.' 
+        });
+      }
+    }
+
+    // Check if login was successful by looking for feed or home
+    if (currentUrl.includes('login') || currentUrl.includes('uas/login')) {
+      await browser.close();
+      return res.status(400).json({ 
+        error: 'Login failed. Please check your LinkedIn email and password in the .env file.' 
+      });
+    }
+
+    console.log('Logged in successfully!');
+
+    // Navigate to feed/home
+    await page.goto('https://www.linkedin.com/feed/', { 
+      waitUntil: 'domcontentloaded',
+      timeout: 60000 
+    });
+
+    // Wait for the feed to load
+    await delay(5000);
+
+    console.log('Creating post...');
+
+    // Wait for page to be fully loaded
+    await delay(2000);
+    
+    // Find the "Start a post" button by text content (most reliable for Ember apps)
+    console.log('Looking for "Start a post" button...');
+    
+    const startPostButton = await page.evaluate(() => {
+      const buttons = Array.from(document.querySelectorAll('button'));
+      const postButton = buttons.find(btn => 
+        btn.textContent.trim() === 'Start a post' && 
+        btn.offsetParent !== null
+      );
+      return postButton ? true : false;
+    });
+    
+    if (!startPostButton) {
+      await page.screenshot({ path: 'debug-feed.png', fullPage: true });
+      await browser.close();
+      return res.status(400).json({ 
+        error: 'Could not find "Start a post" button on the page.' 
+      });
+    }
+    
+    console.log('✓ Found "Start a post" button!');
+    
+    let modalOpened = false;
+    
+    // Method 1: Find by text and click with Puppeteer
+    if (!modalOpened) {
+      try {
+        console.log('Method 1: Finding button by XPath and clicking...');
+        
+        const [button] = await page.$x("//button[contains(., 'Start a post')]");
+        if (button) {
+          // Hover over the button first
+          await button.hover();
+          await delay(500);
+          
+          // Click the button
+          await button.click();
+          console.log('Clicked button, waiting for modal...');
+          await delay(4000);
+          
+          // Check if modal opened
+          const hasModal = await page.evaluate(() => {
+            return document.querySelector('[role="dialog"]') !== null ||
+                   document.querySelectorAll('[contenteditable="true"]').length > 0;
+          });
+          
+          if (hasModal) {
+            console.log('✓ Modal opened successfully with XPath click!');
+            modalOpened = true;
+          }
+        }
+      } catch (e) {
+        console.log('XPath method failed:', e.message);
+      }
+    }
+    
+    // Method 2: JavaScript click by text content
+    if (!modalOpened) {
+      console.log('Method 2: JavaScript click by text content...');
+      await page.evaluate(() => {
+        const buttons = Array.from(document.querySelectorAll('button'));
+        const postButton = buttons.find(btn => btn.textContent.trim() === 'Start a post');
+        if (postButton) {
+          postButton.focus();
+          postButton.click();
+        }
+      });
+      await delay(4000);
+      
+      const hasModal = await page.evaluate(() => {
+        return document.querySelector('[role="dialog"]') !== null ||
+               document.querySelectorAll('[contenteditable="true"]').length > 0;
+      });
+      
+      if (hasModal) {
+        console.log('✓ Modal opened with JavaScript click!');
+        modalOpened = true;
+      }
+    }
+    
+    // Method 3: Trigger multiple events
+    if (!modalOpened) {
+      console.log('Method 3: Triggering multiple mouse events...');
+      await page.evaluate(() => {
+        const buttons = Array.from(document.querySelectorAll('button'));
+        const postButton = buttons.find(btn => btn.textContent.trim() === 'Start a post');
+        if (postButton) {
+          // Simulate complete mouse interaction
+          postButton.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+          postButton.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+          postButton.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+          postButton.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+          postButton.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        }
+      });
+      await delay(4000);
+      
+      const hasModal = await page.evaluate(() => {
+        return document.querySelector('[role="dialog"]') !== null ||
+               document.querySelectorAll('[contenteditable="true"]').length > 0;
+      });
+      
+      if (hasModal) {
+        console.log('✓ Modal opened with mouse events!');
+        modalOpened = true;
+      }
+    }
+    
+    // Method 4: Try clicking the share box area instead of the button
+    if (!modalOpened) {
+      console.log('Method 4: Trying share box area...');
+      await page.evaluate(() => {
+        const shareBox = document.querySelector('.share-box-feed-entry__trigger') || 
+                         document.querySelector('.share-box') ||
+                         document.querySelector('[data-test-share-box-trigger]');
+        if (shareBox) {
+          shareBox.click();
+        }
+      });
+      await delay(4000);
+      
+      const hasModal = await page.evaluate(() => {
+        return document.querySelector('[role="dialog"]') !== null ||
+               document.querySelectorAll('[contenteditable="true"]').length > 0;
+      });
+      
+      if (hasModal) {
+        console.log('✓ Modal opened with share box click!');
+        modalOpened = true;
+      }
+    }
+    
+    if (!modalOpened) {
+      console.log('All methods failed to open modal.');
+      
+      await page.screenshot({ path: 'debug-feed.png', fullPage: true });
+      console.log('Screenshot saved to debug-feed.png');
+      
+      await browser.close();
+      return res.status(400).json({ 
+        error: 'Could not open the post creation modal after trying multiple methods. The "Start a post" button was found and clicked but the modal did not appear. This may be due to LinkedIn\'s security measures detecting automation. Try: 1) Disable 2FA temporarily, 2) Login manually to LinkedIn in a regular browser first, 3) Wait a few minutes and try again.'
+      });
+    }
+    
+    console.log('Post modal opened successfully!');
+
+    // Wait for the post editor to appear
+    console.log('Waiting for post editor modal to fully load...');
+    await delay(3000); // Give more time for modal to fully open
+    
+    // First, try to find the modal/dialog container
+    const modalSelectors = [
+      'div[role="dialog"]',
+      'div.share-box',
+      'div.artdeco-modal',
+      'div[data-test-modal]'
+    ];
+    
+    let modalFound = false;
+    for (const selector of modalSelectors) {
+      try {
+        const modal = await page.$(selector);
+        if (modal) {
+          console.log(`Found modal with selector: ${selector}`);
+          modalFound = true;
+          break;
+        }
+      } catch (e) {
+        continue;
+      }
+    }
+    
+    if (modalFound) {
+      console.log('Post modal opened successfully, looking for editor...');
+    } else {
+      console.log('Could not find modal, will try to find editor directly...');
+    }
+    
+    // Now look for the editor with many different selectors
+    const editorSelectors = [
+      'div.ql-editor[contenteditable="true"]',
+      'div.ql-editor',
+      'div[contenteditable="true"][role="textbox"]',
+      'div[contenteditable="true"]',
+      'div[aria-placeholder*="talk about"]',
+      'div[aria-placeholder*="What do you want to talk about"]',
+      'div[data-placeholder*="talk"]',
+      'div[role="textbox"]',
+      'div[aria-label*="content"]',
+      '.ql-container .ql-editor',
+      'div.editor-content',
+      '[contenteditable="true"]'
+    ];
+
+    let editor = null;
+    let editorSelector = null;
+    
+    for (const selector of editorSelectors) {
+      try {
+        console.log(`Trying editor selector: ${selector}`);
+        await page.waitForSelector(selector, { timeout: 3000 });
+        editor = await page.$(selector);
+        if (editor) {
+          // Verify the element is visible
+          const isVisible = await page.evaluate(el => {
+            const style = window.getComputedStyle(el);
+            return style.display !== 'none' && 
+                   style.visibility !== 'hidden' && 
+                   style.opacity !== '0' &&
+                   el.offsetParent !== null;
+          }, editor);
+          
+          if (isVisible) {
+            editorSelector = selector;
+            console.log(`✓ Found visible editor with selector: ${selector}`);
+            break;
+          } else {
+            console.log(`Found editor but not visible: ${selector}`);
+          }
+        }
+      } catch (e) {
+        console.log(`Failed with selector: ${selector}`);
+        continue;
+      }
+    }
+
+    if (!editor) {
+      // Take a screenshot for debugging
+      await page.screenshot({ path: 'debug-editor.png', fullPage: true });
+      console.log('Screenshot saved to debug-editor.png');
+      
+      // Print page info for debugging
+      const pageInfo = await page.evaluate(() => {
+        return {
+          url: window.location.href,
+          title: document.title,
+          hasModal: !!document.querySelector('[role="dialog"]'),
+          contentEditableCount: document.querySelectorAll('[contenteditable="true"]').length
+        };
+      });
+      console.log('Page info:', pageInfo);
+      
+      await browser.close();
+      return res.status(400).json({ 
+        error: 'Could not find the post editor. LinkedIn UI may have changed. A screenshot has been saved to debug-editor.png for troubleshooting.',
+        debug: pageInfo
+      });
+    }
+    
+    // Type the content
+    console.log(`Typing content with hashtags: ${fullContent.substring(0, 50)}...`);
+    
+    // Focus on the editor with multiple attempts
+    await editor.click({ clickCount: 3 }); // Triple click to select all
+    await delay(500);
+    
+    // Clear any existing content
+    await page.evaluate(el => el.innerHTML = '', editor);
+    await delay(500);
+    
+    // Click again to focus
+    await editor.click();
+    await delay(1000);
+    
+    // Type the full content including hashtags
+    // Use page.evaluate to set the text directly (more reliable)
+    await page.evaluate((el, text) => {
+      el.focus();
+      // Set textContent instead of innerHTML to preserve line breaks
+      el.textContent = text;
+      // Trigger input event so LinkedIn knows content changed
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }, editor, fullContent);
+    
+    await delay(2000);
+    
+    console.log('Content typed successfully!');
+
+    console.log('Looking for Post button...');
+
+    // Wait for Post button to be enabled
+    await delay(2000);
+
+    // Click the Post button - try multiple approaches
+    const postButtonSelectors = [
+      'button.share-actions__primary-action:not([disabled])',
+      'button[data-test-share-post-button]',
+      'button[aria-label*="Post"]:not([disabled])',
+      '.share-actions button.artdeco-button--primary:not([disabled])',
+      'button.share-actions__primary-action',
+      'button[type="submit"]'
+    ];
+
+    let posted = false;
+    for (const selector of postButtonSelectors) {
+      try {
+        // Wait a bit for the button to be enabled
+        await delay(1000);
+        
+        const button = await page.$(selector);
+        if (button) {
+          // Check if button is enabled
+          const isDisabled = await page.evaluate(btn => btn.disabled, button);
+          if (!isDisabled) {
+            console.log(`Clicking post button with selector: ${selector}`);
+            await button.click();
+            posted = true;
+            await delay(3000);
+            break;
+          } else {
+            console.log(`Button found but disabled: ${selector}`);
+          }
+        }
+      } catch (e) {
+        console.log(`Failed with selector ${selector}: ${e.message}`);
+        continue;
+      }
+    }
+
+    if (!posted) {
+      // Take a screenshot for debugging
+      await page.screenshot({ path: 'debug-postbutton.png', fullPage: false });
+      console.log('Screenshot saved to debug-postbutton.png');
+      
+      // Try one more time with JavaScript click
+      try {
+        console.log('Attempting JavaScript click as fallback...');
+        const jsClickResult = await page.evaluate(() => {
+          const buttons = Array.from(document.querySelectorAll('button'));
+          const postButton = buttons.find(btn => 
+            btn.textContent.toLowerCase().includes('post') && 
+            !btn.disabled &&
+            btn.offsetParent !== null
+          );
+          if (postButton) {
+            postButton.click();
+            return true;
+          }
+          return false;
+        });
+        
+        if (jsClickResult) {
+          console.log('JavaScript click succeeded!');
+          posted = true;
+          await delay(3000);
+        }
+      } catch (jsError) {
+        console.log('JavaScript click also failed');
+      }
+    }
+    
+    if (!posted) {
+      await browser.close();
+      return res.status(400).json({ 
+        error: 'Could not click the Post button. It may be disabled or not found. A screenshot has been saved to debug-postbutton.png for troubleshooting.' 
+      });
+    }
+
+    // Wait for the post to be published
+    console.log('Waiting for post to be published...');
+    await delay(3000);
+
+    console.log('Post published successfully!');
+    
+    // Get the recent activity URL to show the latest posts
+    let postUrl = null;
+    try {
+      console.log('Getting profile recent activity URL...');
+      
+      const profileUrl = await page.evaluate(() => {
+        const profileLink = document.querySelector('a[href*="/in/"]');
+        return profileLink ? profileLink.href : null;
+      });
+      
+      if (profileUrl) {
+        const username = profileUrl.match(/\/in\/([^\/\?]+)/)?.[1];
+        if (username) {
+          postUrl = `https://www.linkedin.com/in/${username}/recent-activity/all/`;
+          console.log('Recent activity URL:', postUrl);
+        }
+      }
+    } catch (urlError) {
+      console.log('Could not get recent activity URL:', urlError.message);
+      // Continue anyway - post was successful
+    }
+    
+    // Take a success screenshot
+    await page.screenshot({ path: 'success-post.png', fullPage: false });
+    console.log('Success screenshot saved to success-post.png');
+
+    await browser.close();
+
+    res.json({ 
+      success: true, 
+      message: 'Posted to LinkedIn successfully!',
+      postUrl: postUrl || null
+    });
+
+  } catch (error) {
+    console.error('Error posting to LinkedIn:', error);
+    
+    if (browser) {
+      await browser.close();
+    }
+
+    res.status(500).json({ 
+      error: 'Failed to post to LinkedIn',
+      details: error.message 
+    });
+  }
+});
+
+// Route: Post to LinkedIn Group using Puppeteer
+app.post('/api/post-to-linkedin-group', async (req, res) => {
+  let browser;
+  try {
+    const { content, hashtags } = req.body;
+
+    if (!content) {
+      return res.status(400).json({ 
+        error: 'Content is required' 
+      });
+    }
+
+    // Hard-coded group URL
+    const groupUrl = 'https://www.linkedin.com/groups/17767014/';
+
+    // Check if LinkedIn credentials are available
+    if (!process.env.LINKEDIN_EMAIL || !process.env.LINKEDIN_PASSWORD) {
+      return res.status(400).json({ 
+        error: 'LinkedIn email and password not configured. Please add LINKEDIN_EMAIL and LINKEDIN_PASSWORD to your .env file.' 
+      });
+    }
+
+    // Combine content with hashtags
+    const fullContent = hashtags ? `${content}\n\n${hashtags}` : content;
+    
+    console.log('='.repeat(50));
+    console.log('CONTENT TO POST TO GROUP:');
+    console.log(fullContent);
+    console.log('GROUP URL:', groupUrl);
+    console.log('='.repeat(50));
+
+    console.log('Launching browser...');
+    
+    // Launch browser
+    browser = await puppeteer.launch({
+      headless: false,
+      args: [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-blink-features=AutomationControlled',
+        '--disable-dev-shm-usage'
+      ]
+    });
+
+    const page = await browser.newPage();
+    
+    await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36');
+    await page.setViewport({ width: 1280, height: 800 });
+
+    console.log('Navigating to LinkedIn...');
+    
+    // Navigate to LinkedIn login
+    await page.goto('https://www.linkedin.com/login', { 
+      waitUntil: 'domcontentloaded',
+      timeout: 60000 
+    });
+
+    await delay(2000);
+
+    console.log('Logging in...');
+
+    // Fill in login credentials
+    await page.waitForSelector('#username', { timeout: 10000 });
+    await page.type('#username', process.env.LINKEDIN_EMAIL, { delay: 100 });
+    await page.type('#password', process.env.LINKEDIN_PASSWORD, { delay: 100 });
+
+    // Click login button
+    await page.click('button[type="submit"]');
+    
+    try {
+      await page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 60000 });
+    } catch (error) {
+      console.log('Navigation timeout, checking if login was successful...');
+    }
+
+    await delay(3000);
+
+    console.log('Login attempt completed, checking status...');
+
+    // Check for security checkpoint
+    const currentUrl = page.url();
+    if (currentUrl.includes('checkpoint') || currentUrl.includes('challenge')) {
+      console.log('Security checkpoint detected');
+      await delay(30000);
+      
+      if (page.url().includes('checkpoint') || page.url().includes('challenge')) {
+        await browser.close();
+        return res.status(400).json({ 
+          error: 'LinkedIn security verification required. Please complete the verification in the browser window and try again.' 
+        });
+      }
+    }
+
+    // Check if login was successful
+    if (currentUrl.includes('login') || currentUrl.includes('uas/login')) {
+      await browser.close();
+      return res.status(400).json({ 
+        error: 'Login failed. Please check your LinkedIn email and password in the .env file.' 
+      });
+    }
+
+    console.log('Logged in successfully!');
+
+    // Navigate to the group page
+    console.log('Navigating to group:', groupUrl);
+    await page.goto(groupUrl, { 
+      waitUntil: 'domcontentloaded',
+      timeout: 60000 
+    });
+
+    await delay(5000);
+
+    console.log('Creating group post...');
+    
+    // Scroll down to make sure post area is visible
+    console.log('Scrolling to reveal post area...');
+    await page.evaluate(() => {
+      window.scrollTo(0, 600);
+    });
+    await delay(3000);
+
+    let modalOpened = false;
+    let editor = null;
+    
+    // Take a screenshot before trying to interact
+    await page.screenshot({ path: 'debug-group-before.png', fullPage: true });
+    console.log('Screenshot saved: debug-group-before.png');
+    
+    // First, try to find ALL possible interactive elements
+    console.log('Analyzing ALL interactive elements on page...');
+    const pageElements = await page.evaluate(() => {
+      const buttons = Array.from(document.querySelectorAll('button')).map(el => ({
+        type: 'button',
+        text: el.textContent.trim().substring(0, 50),
+        ariaLabel: el.getAttribute('aria-label'),
+        visible: el.offsetParent !== null
+      }));
+      
+      const editables = Array.from(document.querySelectorAll('[contenteditable="true"]')).map(el => ({
+        type: 'contenteditable',
+        tag: el.tagName,
+        placeholder: el.getAttribute('placeholder'),
+        ariaLabel: el.getAttribute('aria-label'),
+        className: el.className.substring(0, 50),
+        visible: el.offsetParent !== null
+      }));
+      
+      const textareas = Array.from(document.querySelectorAll('textarea')).map(el => ({
+        type: 'textarea',
+        placeholder: el.getAttribute('placeholder'),
+        ariaLabel: el.getAttribute('aria-label'),
+        visible: el.offsetParent !== null
+      }));
+      
+      const inputs = Array.from(document.querySelectorAll('input[type="text"]')).map(el => ({
+        type: 'input',
+        placeholder: el.getAttribute('placeholder'),
+        ariaLabel: el.getAttribute('aria-label'),
+        visible: el.offsetParent !== null
+      }));
+      
+      return { buttons: buttons.slice(0, 30), editables, textareas, inputs };
+    });
+    
+    console.log('=== PAGE ANALYSIS ===');
+    console.log('Buttons:', JSON.stringify(pageElements.buttons, null, 2));
+    console.log('Contenteditable:', JSON.stringify(pageElements.editables, null, 2));
+    console.log('Textareas:', JSON.stringify(pageElements.textareas, null, 2));
+    console.log('Inputs:', JSON.stringify(pageElements.inputs, null, 2));
+    console.log('===================');
+    
+    // First, close any open modals (like event creation)
+    console.log('Checking for and closing any unwanted modals...');
+    await page.evaluate(() => {
+      // Look for close/dismiss buttons
+      const closeButtons = Array.from(document.querySelectorAll('button'));
+      const dismissBtn = closeButtons.find(btn => {
+        const ariaLabel = (btn.getAttribute('aria-label') || '').toLowerCase();
+        return ariaLabel.includes('dismiss') || ariaLabel.includes('close');
+      });
+      if (dismissBtn && dismissBtn.offsetParent !== null) {
+        dismissBtn.click();
+      }
+    });
+    await delay(1000);
+    
+    // Strategy 1: Look specifically for post/contribute in visible text areas first
+    console.log('Strategy 1: Looking for post input area with placeholder text...');
+    const foundPostArea = await page.evaluate(() => {
+      // Look for input areas with relevant placeholders
+      const editables = Array.from(document.querySelectorAll('[contenteditable="true"]'));
+      const textareas = Array.from(document.querySelectorAll('textarea'));
+      
+      for (const el of [...editables, ...textareas]) {
+        const placeholder = (el.getAttribute('placeholder') || '').toLowerCase();
+        const ariaLabel = (el.getAttribute('aria-label') || '').toLowerCase();
+        
+        // Look for common group post placeholders
+        if ((placeholder.includes('contribute') || 
+             placeholder.includes('share') ||
+             placeholder.includes('post') ||
+             placeholder.includes('what do you want to talk about') ||
+             ariaLabel.includes('contribute') ||
+             ariaLabel.includes('share your thoughts')) &&
+            el.offsetParent !== null) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          el.click();
+          el.focus();
+          return { success: true, placeholder, ariaLabel };
+        }
+      }
+      return { success: false };
+    });
+    
+    if (foundPostArea.success) {
+      console.log('✓ Found post input area with placeholder:', foundPostArea.placeholder || foundPostArea.ariaLabel);
+      await delay(3000);
+      modalOpened = true;
+    }
+    
+    // Strategy 2: Click any button that might open post dialog (excluding events)
+    if (!modalOpened) {
+      console.log('Strategy 2: Looking for buttons that might open post creation...');
+    const clickedButton = await page.evaluate(() => {
+      const buttons = Array.from(document.querySelectorAll('button'));
+      
+      // Look for buttons with these keywords (but exclude event-related)
+      const includeKeywords = ['contribute', 'post', 'share', 'write', 'add post', 'start a post'];
+      const excludeKeywords = ['event', 'calendar', 'meeting'];
+      
+      for (const btn of buttons) {
+        const text = btn.textContent.toLowerCase();
+        const ariaLabel = (btn.getAttribute('aria-label') || '').toLowerCase();
+        const combinedText = text + ' ' + ariaLabel;
+        
+        // Skip if contains exclude keywords
+        if (excludeKeywords.some(keyword => combinedText.includes(keyword))) {
+          continue;
+        }
+        
+        // Check for include keywords
+        if (includeKeywords.some(keyword => combinedText.includes(keyword)) && btn.offsetParent !== null) {
+          btn.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          btn.click();
+          return { success: true, text: btn.textContent.trim(), ariaLabel: btn.getAttribute('aria-label') };
+        }
+      }
+      return { success: false };
+    });
+    
+    if (clickedButton.success) {
+      console.log('✓ Clicked button:', clickedButton.text, clickedButton.ariaLabel);
+      await delay(4000);
+      
+      const hasModal = await page.evaluate(() => {
+        return document.querySelector('[role="dialog"]') !== null ||
+               document.querySelectorAll('[contenteditable="true"]').length > 0;
+      });
+      
+      if (hasModal) {
+        console.log('✓ Modal/editor appeared after button click!');
+        modalOpened = true;
+      }
+    }
+    
+    // Strategy 3: Try to find and click any contenteditable or textarea
+    if (!modalOpened) {
+      console.log('Strategy 3: Looking for direct contenteditable/textarea...');
+      const foundInput = await page.evaluate(() => {
+        // Try contenteditable first
+        const editables = Array.from(document.querySelectorAll('[contenteditable="true"]'));
+        for (const el of editables) {
+          if (el.offsetParent !== null) {
+            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            el.click();
+            el.focus();
+            return { success: true, type: 'contenteditable', tag: el.tagName };
+          }
+        }
+        
+        // Try textareas
+        const textareas = Array.from(document.querySelectorAll('textarea'));
+        for (const el of textareas) {
+          if (el.offsetParent !== null) {
+            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            el.click();
+            el.focus();
+            return { success: true, type: 'textarea' };
+          }
+        }
+        
+        return { success: false };
+      });
+      
+      if (foundInput.success) {
+        console.log('✓ Found and clicked:', foundInput.type, foundInput.tag);
+        await delay(3000);
+        modalOpened = true;
+      }
+    }
+    
+    // Strategy 4: Try clicking on the share box area (common in groups)
+    if (!modalOpened) {
+      console.log('Strategy 4: Looking for share box area...');
+      const shareBoxClicked = await page.evaluate(() => {
+        const selectors = [
+          '.share-box',
+          '[data-control-name*="share"]',
+          '[class*="share"]',
+          '[class*="composer"]',
+          '[class*="post-box"]'
+        ];
+        
+        for (const selector of selectors) {
+          try {
+            const elements = document.querySelectorAll(selector);
+            for (const el of elements) {
+              if (el.offsetParent !== null) {
+                el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                el.click();
+                return { success: true, selector };
+              }
+            }
+          } catch (e) {
+            continue;
+          }
+        }
+        return { success: false };
+      });
+      
+      if (shareBoxClicked.success) {
+        console.log('✓ Clicked share box:', shareBoxClicked.selector);
+        await delay(3000);
+        modalOpened = true;
+      }
+    }
+
+    if (!modalOpened) {
+      await page.screenshot({ path: 'debug-group-after.png', fullPage: true });
+      console.log('Could not find post creation interface.');
+      console.log('Screenshots saved: debug-group-before.png and debug-group-after.png');
+      await browser.close();
+      return res.status(400).json({ 
+        error: 'Could not find the group post input area. Your group might not allow posting yet, or you may not have posting permissions. Check the screenshots: debug-group-before.png and debug-group-after.png. You can also try posting directly on LinkedIn first to ensure the group allows posts.' 
+      });
+    }
+
+    console.log('Group post modal opened, looking for editor...');
+    await delay(2000);
+
+    // Find the editor
+    const editorSelectors = [
+      'div.ql-editor[contenteditable="true"]',
+      'div[contenteditable="true"][role="textbox"]',
+      'div[contenteditable="true"]',
+      'textarea',
+      '[contenteditable="true"]'
+    ];
+
+    for (const selector of editorSelectors) {
+      try {
+        await page.waitForSelector(selector, { timeout: 3000 });
+        editor = await page.$(selector);
+        if (editor) {
+          const isVisible = await page.evaluate(el => {
+            const style = window.getComputedStyle(el);
+            return style.display !== 'none' && 
+                   style.visibility !== 'hidden' && 
+                   el.offsetParent !== null;
+          }, editor);
+          
+          if (isVisible) {
+            console.log(`✓ Found editor: ${selector}`);
+            break;
+          }
+        }
+      } catch (e) {
+        continue;
+      }
+    }
+
+    if (!editor) {
+      await page.screenshot({ path: 'debug-group-editor.png', fullPage: true });
+      await browser.close();
+      return res.status(400).json({ 
+        error: 'Could not find the group post editor. Screenshot saved to debug-group-editor.png.' 
+      });
+    }
+
+    // Type the content
+    console.log('Typing content...');
+    
+    await editor.click({ clickCount: 3 });
+    await delay(500);
+    
+    await page.evaluate(el => el.innerHTML = '', editor);
+    await delay(500);
+    
+    await editor.click();
+    await delay(1000);
+    
+    // Set text content to preserve line breaks
+    await page.evaluate((el, text) => {
+      el.focus();
+      el.textContent = text;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }, editor, fullContent);
+    
+    await delay(2000);
+    
+    console.log('Content typed successfully!');
+
+    console.log('Looking for Post button...');
+    await delay(2000);
+
+    // Click the Post button
+    const postButtonSelectors = [
+      'button[aria-label*="Post"]:not([disabled])',
+      'button.share-actions__primary-action:not([disabled])',
+      'button[data-test-share-post-button]',
+      '.share-actions button.artdeco-button--primary:not([disabled])'
+    ];
+
+    let posted = false;
+    for (const selector of postButtonSelectors) {
+      try {
+        await delay(1000);
+        
+        const button = await page.$(selector);
+        if (button) {
+          const isDisabled = await page.evaluate(btn => btn.disabled, button);
+          if (!isDisabled) {
+            console.log(`Clicking post button: ${selector}`);
+            await button.click();
+            posted = true;
+            await delay(3000);
+            break;
+          }
+        }
+      } catch (e) {
+        continue;
+      }
+    }
+
+    if (!posted) {
+      // Try JavaScript click as fallback
+      console.log('Attempting JavaScript click...');
+      const jsClickResult = await page.evaluate(() => {
+        const buttons = Array.from(document.querySelectorAll('button'));
+        const postButton = buttons.find(btn => 
+          btn.textContent.toLowerCase().includes('post') && 
+          !btn.disabled &&
+          btn.offsetParent !== null
+        );
+        if (postButton) {
+          postButton.click();
+          return true;
+        }
+        return false;
+      });
+      
+      if (jsClickResult) {
+        console.log('JavaScript click succeeded!');
+        posted = true;
+        await delay(3000);
+      }
+    }
+    
+    if (!posted) {
+      await page.screenshot({ path: 'debug-group-postbutton.png', fullPage: false });
+      await browser.close();
+      return res.status(400).json({ 
+        error: 'Could not click the Post button. Screenshot saved to debug-group-postbutton.png.' 
+      });
+    }
+
+    console.log('Post button clicked! Waiting for post to be created...');
+    await delay(5000);
+
+    // Verify the post was created by checking if modal closed or post appeared
+    const postVerification = await page.evaluate(() => {
+      const modal = document.querySelector('[role="dialog"]');
+      const hasModal = modal !== null;
+      return {
+        modalStillOpen: hasModal,
+        modalExists: modal ? true : false
+      };
+    });
+    
+    console.log('Post verification:', postVerification);
+    
+    // If modal is still open, there might be an error or validation issue
+    if (postVerification.modalStillOpen) {
+      console.log('WARNING: Modal is still open after clicking Post button.');
+      console.log('This might indicate the post was not accepted. Checking for errors...');
+      
+      // Check for error messages
+      const errorMessage = await page.evaluate(() => {
+        const errors = document.querySelectorAll('[role="alert"], .artdeco-inline-feedback--error, .error-message');
+        if (errors.length > 0) {
+          return Array.from(errors).map(err => err.textContent.trim()).join('; ');
+        }
+        return null;
+      });
+      
+      if (errorMessage) {
+        console.log('ERROR FOUND:', errorMessage);
+        await page.screenshot({ path: 'error-group-post.png', fullPage: true });
+        await browser.close();
+        return res.status(400).json({ 
+          error: `LinkedIn rejected the post: ${errorMessage}. Screenshot saved to error-group-post.png.` 
+        });
+      }
+      
+      // Take screenshot and wait longer
+      await page.screenshot({ path: 'debug-post-pending.png', fullPage: true });
+      console.log('Waiting 10 more seconds to see if post completes...');
+      await delay(10000);
+    }
+    
+    // Take final screenshot
+    await page.screenshot({ path: 'success-group-post.png', fullPage: true });
+    console.log('Success screenshot saved to success-group-post.png');
+    
+    // Navigate back to group to verify post appeared
+    console.log('Refreshing group page to verify post...');
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await delay(5000);
+    
+    await page.screenshot({ path: 'group-after-post.png', fullPage: true });
+    console.log('Group page screenshot saved: group-after-post.png');
+    
+    console.log('==========================================');
+    console.log('Post completed! Check these screenshots:');
+    console.log('1. success-group-post.png - Right after posting');
+    console.log('2. group-after-post.png - Group page after refresh');
+    console.log('If your post does not appear in group-after-post.png, LinkedIn may be filtering it as spam.');
+    console.log('==========================================');
+
+    // Keep browser open for 30 seconds for manual verification
+    console.log('Keeping browser open for 30 seconds for manual verification...');
+    console.log('Check the browser to see if the post actually appeared!');
+    await delay(30000);
+
+    await browser.close();
+
+    res.json({ 
+      success: true, 
+      message: 'Posted to LinkedIn group! Check screenshots: success-group-post.png and group-after-post.png to verify the post appeared.',
+      postUrl: groupUrl
+    });
+
+  } catch (error) {
+    console.error('Error posting to LinkedIn group:', error);
+    
+    if (browser) {
+      try {
+        await browser.close();
+      } catch (closeError) {
+        console.log('Error closing browser:', closeError.message);
+      }
+    }
+
+    res.status(500).json({ 
+      error: 'Failed to post to LinkedIn group',
+      details: error.message 
+    });
+  }
+});
+
+// Start server
+app.listen(PORT, () => {
+  console.log(`Server is running on http://localhost:${PORT}`);
+  console.log('\nMake sure to:');
+  console.log('1. Copy .env.example to .env');
+  console.log('2. Add your Azure OpenAI credentials');
+  console.log('3. Add your LinkedIn email and password');
+  console.log('\nNote: Browser will open automatically when posting (headless: false)');
+});
